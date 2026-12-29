@@ -1,24 +1,29 @@
+use std::error::Error;
 use std::fmt;
+use std::io;
+use std::io::ErrorKind;
 use std::time::Duration;
+use std::time::Instant;
 
-use socket2::{Socket, TcpKeepalive};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use dap_frame::FRAME_MAGIC;
+use dap_frame::FrameError;
+use dap_frame::HEADER_LEN;
+use dap_frame::MAX_FRAME_LEN;
+use socket2::Socket;
+use socket2::TcpKeepalive;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time;
 
 use crate::metrics;
 
-const MAX_FRAME: usize = 4096;
-
-const FRAME_MAGIC: u8 = 0xDA;
-
 #[derive(Debug)]
 pub enum LinkError {
-    Io(std::io::Error),
+    Io(io::Error),
     Disconnected,
     Timeout,
-    FrameTooLarge(usize),
-    Garbage,
+    Frame(FrameError),
 }
 
 impl fmt::Display for LinkError {
@@ -27,13 +32,18 @@ impl fmt::Display for LinkError {
             LinkError::Io(e) => write!(f, "链路 IO 错误: {e}"),
             LinkError::Disconnected => write!(f, "链路已断开"),
             LinkError::Timeout => write!(f, "链路超时"),
-            LinkError::FrameTooLarge(n) => write!(f, "帧长度非法: {n}"),
-            LinkError::Garbage => write!(f, "链路数据无法同步"),
+            LinkError::Frame(e) => write!(f, "帧协议错误: {e}"),
         }
     }
 }
 
-impl std::error::Error for LinkError {}
+impl Error for LinkError {}
+
+impl From<FrameError> for LinkError {
+    fn from(err: FrameError) -> Self {
+        LinkError::Frame(err)
+    }
+}
 
 pub struct DapLink {
     addr: String,
@@ -47,14 +57,10 @@ impl DapLink {
         Self {
             addr: addr.into(),
             stream: None,
-            // 上限须低于宿主侧 USB 超时
+            // Keep timeouts below the host USB URB timeout.
             read_timeout: Duration::from_secs(2),
             write_timeout: Duration::from_secs(1),
         }
-    }
-
-    pub fn _addr(&self) -> &str {
-        &self.addr
     }
 
     fn disconnect(&mut self) {
@@ -94,12 +100,9 @@ impl DapLink {
 
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), LinkError> {
         let stream = self.stream.as_mut().ok_or(LinkError::Disconnected)?;
-        let fut = stream.read_exact(buf);
-        match time::timeout(self.read_timeout, fut).await {
+        match time::timeout(self.read_timeout, stream.read_exact(buf)).await {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                Err(LinkError::Disconnected)
-            }
+            Ok(Err(e)) if e.kind() == ErrorKind::UnexpectedEof => Err(LinkError::Disconnected),
             Ok(Err(e)) => Err(LinkError::Io(e)),
             Err(_) => Err(LinkError::Timeout),
         }
@@ -107,8 +110,7 @@ impl DapLink {
 
     async fn write_all(&mut self, data: &[u8]) -> Result<(), LinkError> {
         let stream = self.stream.as_mut().ok_or(LinkError::Disconnected)?;
-        let fut = stream.write_all(data);
-        match time::timeout(self.write_timeout, fut).await {
+        match time::timeout(self.write_timeout, stream.write_all(data)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(LinkError::Io(e)),
             Err(_) => Err(LinkError::Timeout),
@@ -116,14 +118,14 @@ impl DapLink {
     }
 
     pub async fn request(&mut self, payload: &[u8]) -> Result<Vec<u8>, LinkError> {
-        if payload.len() > MAX_FRAME {
-            return Err(LinkError::FrameTooLarge(payload.len()));
+        if payload.len() > MAX_FRAME_LEN {
+            return Err(FrameError::FrameTooLarge(payload.len()).into());
         }
         metrics::bump(&metrics::LINK_REQUESTS);
-        let t0 = std::time::Instant::now();
+        let started = Instant::now();
         let err = match self.try_request(payload).await {
             Ok(resp) => {
-                metrics::note_rtt(t0.elapsed().as_micros() as u64);
+                metrics::note_rtt(started.elapsed().as_micros() as u64);
                 return Ok(resp);
             }
             Err(e) => e,
@@ -131,21 +133,28 @@ impl DapLink {
         tracing::warn!("[link:{}] 请求失败（{err}），重连后重试一次", self.addr);
         metrics::bump(&metrics::LINK_RETRIES);
         self.disconnect();
-        self.connect().await?;
-        let result = self.try_request(payload).await;
-        if let Err(e) = &result {
+        if let Err(e) = self.connect().await {
             metrics::note_link_error(e.to_string());
+            return Err(e);
         }
-        result
+        match self.try_request(payload).await {
+            Ok(resp) => {
+                metrics::note_rtt(started.elapsed().as_micros() as u64);
+                Ok(resp)
+            }
+            Err(e) => {
+                metrics::note_link_error(e.to_string());
+                Err(e)
+            }
+        }
     }
 
     async fn try_request(&mut self, payload: &[u8]) -> Result<Vec<u8>, LinkError> {
         self.ensure().await?;
 
-        let mut wire = Vec::with_capacity(3 + payload.len());
-        wire.push(FRAME_MAGIC);
-        wire.push((payload.len() & 0xFF) as u8);
-        wire.push((payload.len() >> 8) as u8);
+        let header = dap_frame::encode_header(payload.len())?;
+        let mut wire = Vec::with_capacity(HEADER_LEN + payload.len());
+        wire.extend_from_slice(&header);
         wire.extend_from_slice(payload);
 
         if let Err(e) = self.write_all(&wire).await {
@@ -171,18 +180,70 @@ impl DapLink {
                 break;
             }
             skipped += 1;
-            if skipped > MAX_FRAME {
-                return Err(LinkError::Garbage);
+            if skipped > MAX_FRAME_LEN {
+                return Err(FrameError::Garbage.into());
             }
         }
-        let mut len = [0u8; 2];
-        self.read_exact(&mut len).await?;
-        let n = len[0] as usize | ((len[1] as usize) << 8);
-        if n > MAX_FRAME {
-            return Err(LinkError::FrameTooLarge(n));
+        let mut len_bytes = [0u8; 2];
+        self.read_exact(&mut len_bytes).await?;
+        let len = dap_frame::decode_len(len_bytes);
+        if len > MAX_FRAME_LEN {
+            return Err(FrameError::FrameTooLarge(len).into());
         }
-        let mut payload = vec![0u8; n];
+        let mut payload = vec![0u8; len];
         self.read_exact(&mut payload).await?;
         Ok(payload)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dap_frame::FRAME_MAGIC;
+    use dap_frame::FrameError;
+    use dap_frame::MAX_FRAME_LEN;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    use super::DapLink;
+    use super::LinkError;
+
+    #[tokio::test]
+    async fn request_roundtrip_and_leading_noise() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut hdr = [0u8; 3];
+            socket.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr[0], FRAME_MAGIC);
+            let len = dap_frame::decode_len([hdr[1], hdr[2]]);
+            let mut req = vec![0u8; len];
+            socket.read_exact(&mut req).await.unwrap();
+            assert_eq!(req, [0x00, 0x01]);
+
+            let resp = [0x00, 0x02, b'o', b'k'];
+            let resp_hdr = dap_frame::encode_header(resp.len()).unwrap();
+            socket.write_all(&[0x00, 0xff]).await.unwrap();
+            socket.write_all(&resp_hdr).await.unwrap();
+            socket.write_all(&resp).await.unwrap();
+        });
+
+        let mut link = DapLink::new(addr.to_string());
+        let resp = link.request(&[0x00, 0x01]).await.unwrap();
+        assert_eq!(resp, [0x00, 0x02, b'o', b'k']);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_rejects_oversized_payload() {
+        let mut link = DapLink::new("127.0.0.1:1");
+        let big = vec![0u8; MAX_FRAME_LEN + 1];
+        let err = link.request(&big).await.unwrap_err();
+        assert!(matches!(
+            err,
+            LinkError::Frame(FrameError::FrameTooLarge(n)) if n == MAX_FRAME_LEN + 1
+        ));
     }
 }

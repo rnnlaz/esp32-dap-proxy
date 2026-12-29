@@ -1,12 +1,20 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use serde::Serialize;
 use tokio::sync::broadcast;
-use tracing::field::{Field, Visit};
-use tracing::{Event, Subscriber};
-use tracing_subscriber::layer::{Context, Layer};
+use tracing::Event;
+use tracing::Subscriber;
+use tracing::field::Field;
+use tracing::field::Visit;
+use tracing_subscriber::layer::Context;
+use tracing_subscriber::layer::Layer;
 
 const RING_CAPACITY: usize = 512;
 const CHANNEL_CAPACITY: usize = 1024;
@@ -27,7 +35,7 @@ struct Hub {
 
 static HUB: OnceLock<Hub> = OnceLock::new();
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static START: OnceLock<std::time::Instant> = OnceLock::new();
+static START: OnceLock<Instant> = OnceLock::new();
 
 pub fn init() {
     let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
@@ -35,7 +43,7 @@ pub fn init() {
         tx,
         ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
     });
-    let _ = START.set(std::time::Instant::now());
+    let _ = START.set(Instant::now());
 }
 
 fn publish(level: &str, target: &str, message: String) {
@@ -86,7 +94,7 @@ struct FieldCollector {
 }
 
 impl Visit for FieldCollector {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if field.name() == "message" {
             self.message = format!("{value:?}");
         } else {
@@ -107,22 +115,23 @@ impl Visit for FieldCollector {
 
 impl<S: Subscriber> Layer<S> for HubLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let mut v = FieldCollector {
+        use std::fmt::Write;
+
+        let mut collector = FieldCollector {
             message: String::new(),
             extra: Vec::new(),
         };
-        event.record(&mut v);
-        if !v.extra.is_empty() {
-            v.message.push(' ');
-            for (k, val) in &v.extra {
-                v.message.push_str(&format!("{k}={val} "));
+        event.record(&mut collector);
+        for (k, val) in &collector.extra {
+            if !collector.message.is_empty() {
+                collector.message.push(' ');
             }
-            v.message.pop();
+            let _ = write!(collector.message, "{k}={val}");
         }
         publish(
-            event.metadata().level().to_string().as_str(),
+            event.metadata().level().as_str(),
             event.metadata().target(),
-            v.message,
+            collector.message,
         );
     }
 }

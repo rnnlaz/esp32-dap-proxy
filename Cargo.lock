@@ -117,6 +117,7 @@ name = "esp-daplink-host"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "dap-frame",
  "serde",
  "serde_json",
  "socket2",
