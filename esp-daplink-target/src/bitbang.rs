@@ -1,6 +1,12 @@
-use esp_hal::gpio::{DriveMode, Flex, InputConfig, Output, OutputConfig, Pull};
+use core::hint;
 
-use super::Io;
+use dap_swd::Io;
+use esp_hal::gpio::DriveMode;
+use esp_hal::gpio::Flex;
+use esp_hal::gpio::InputConfig;
+use esp_hal::gpio::Output;
+use esp_hal::gpio::OutputConfig;
+use esp_hal::gpio::Pull;
 
 pub struct BitBangIo<'a> {
     swclk: Output<'a>,
@@ -13,8 +19,8 @@ impl<'a> BitBangIo<'a> {
     const DEFAULT_DELAY: u32 = 20;
 
     pub fn new(mut swclk: Output<'a>, mut swdio: Flex<'a>, delay: Option<u32>) -> Self {
+        // Use OpenDrain with an external pull-up resistor if signal integrity degrades.
         let out_cfg = OutputConfig::default()
-            // 建议用开漏加外部上拉电阻
             .with_drive_mode(DriveMode::PushPull)
             .with_pull(Pull::Up);
         let in_cfg = InputConfig::default().with_pull(Pull::Up);
@@ -35,6 +41,7 @@ impl<'a> BitBangIo<'a> {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_reset(mut self, mut reset: Output<'a>) -> Self {
         let cfg = OutputConfig::default()
             .with_drive_mode(DriveMode::OpenDrain)
@@ -47,7 +54,7 @@ impl<'a> BitBangIo<'a> {
 
     fn nop_delay(&self) {
         for _ in 0..self.delay {
-            core::hint::black_box(());
+            hint::black_box(());
         }
     }
 }

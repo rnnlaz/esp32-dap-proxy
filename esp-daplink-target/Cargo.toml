@@ -9,6 +9,10 @@ name = "esp-daplink-target"
 path = "./src/main.rs"
 
 [dependencies]
+cmsis-dap = { path = "../crates/cmsis-dap" }
+dap-frame = { path = "../crates/dap-frame" }
+dap-swd   = { path = "../crates/dap-swd" }
+
 esp-hal = { git = "https://github.com/esp-rs/esp-hal", branch = "main", features = ["esp32c3", "unstable"] }
 esp-radio = { git = "https://github.com/esp-rs/esp-hal", branch = "main", features = ["esp32c3", "wifi", "ble", "unstable"] }
 esp-bootloader-esp-idf = { git = "https://github.com/esp-rs/esp-hal", branch = "main", features = ["esp32c3"] }
@@ -25,18 +29,15 @@ embassy-time = "0.5.1"
 embassy-futures = "0.1.2"
 embedded-io-async = "0.7.0"
 
-# For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
 [profile.dev]
-# The default debug profile is too slow and too big for resource-constrained devices.
-# Always build with some optimizations enabled.
 opt-level = 's'
 
 [profile.dev.package.esp-radio]
 opt-level = 3
 
 [profile.release]
-codegen-units = 1     # LLVM can perform better optimizations using a single thread
-debug         = 2     # prefer slower builds but better debugging experience
+codegen-units = 1
+debug         = 2
 lto           = 'fat'
 opt-level     = 's'
 

@@ -1,52 +1,44 @@
+use std::env;
+use std::process;
+
 fn main() {
     dotenvy::dotenv().ok();
     println!("cargo:rerun-if-changed=.env");
 
-    if let Ok(ssid) = std::env::var("SSID") {
-        println!("cargo:rustc-env=SSID={}", ssid);
+    if let Ok(ssid) = env::var("SSID") {
+        println!("cargo:rustc-env=SSID={ssid}");
     }
-    if let Ok(password) = std::env::var("PASSWORD") {
-        println!("cargo:rustc-env=PASSWORD={}", password);
+    if let Ok(password) = env::var("PASSWORD") {
+        println!("cargo:rustc-env=PASSWORD={password}");
     }
 
     linker_be_nice();
-    // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
 }
 
 fn linker_be_nice() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = env::args().collect();
     if args.len() > 1 {
         let kind = &args[1];
         let what = &args[2];
 
         match kind.as_str() {
             "undefined-symbol" => match what.as_str() {
-                what if what.starts_with("_defmt_") => {
-                    eprintln!();
+                s if s.starts_with("_defmt_") => {
                     eprintln!(
-                        "💡 `defmt` not found - make sure `defmt.x` is added as a linker script and you have included `use defmt_rtt as _;`"
+                        "`defmt` not found: add `defmt.x` as a linker script and `use defmt_rtt as _;`"
                     );
-                    eprintln!();
                 }
                 "_stack_start" => {
-                    eprintln!();
-                    eprintln!("💡 Is the linker script `linkall.x` missing?");
-                    eprintln!();
+                    eprintln!("Is the linker script `linkall.x` missing?");
                 }
-                what if what.starts_with("esp_rtos_") => {
-                    eprintln!();
+                s if s.starts_with("esp_rtos_") => {
                     eprintln!(
-                        "💡 `esp-radio` has no scheduler enabled. Make sure you have initialized `esp-rtos` or provided an external scheduler."
+                        "`esp-radio` has no scheduler enabled: initialize `esp-rtos` or provide a scheduler."
                     );
-                    eprintln!();
                 }
                 "embedded_test_linker_file_not_added_to_rustflags" => {
-                    eprintln!();
-                    eprintln!(
-                        "💡 `embedded-test` not found - make sure `embedded-test.x` is added as a linker script for tests"
-                    );
-                    eprintln!();
+                    eprintln!("`embedded-test` not found: add `embedded-test.x` for tests.");
                 }
                 "free"
                 | "malloc"
@@ -56,25 +48,20 @@ fn linker_be_nice() {
                 | "realloc_internal"
                 | "calloc_internal"
                 | "free_internal" => {
-                    eprintln!();
                     eprintln!(
-                        "💡 Did you forget the `esp-alloc` dependency or didn't enable the `compat` feature on it?"
+                        "Missing allocator symbols: ensure `esp-alloc` is enabled with `compat`."
                     );
-                    eprintln!();
                 }
                 _ => (),
             },
-            // we don't have anything helpful for "missing-lib" yet
-            _ => {
-                std::process::exit(1);
-            }
+            _ => process::exit(1),
         }
 
-        std::process::exit(0);
+        process::exit(0);
     }
 
     println!(
         "cargo:rustc-link-arg=--error-handling-script={}",
-        std::env::current_exe().unwrap().display()
+        env::current_exe().unwrap().display()
     );
 }
