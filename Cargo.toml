@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/dap-frame",
+    "crates/dap-swd",
     "esp-daplink-host",
 ]
 exclude = [
