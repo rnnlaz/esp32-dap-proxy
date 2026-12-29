@@ -7,56 +7,61 @@
 )]
 #![deny(clippy::large_stack_frames)]
 
+mod bitbang;
+mod channel;
+mod tcp;
+
+use core::panic::PanicInfo;
+
+use dap_swd::Swd;
 use embassy_executor::Spawner;
+use embassy_futures::select;
 use embassy_futures::select::Either;
-use embassy_net::{Runner, StackResources};
-use embassy_time::{Duration, Timer};
-
-use esp_hal::{
-    clock::CpuClock,
-    gpio::{Flex, Level, Output, OutputConfig},
-    ram,
-    rng::Rng,
-    timer::timg::TimerGroup,
-};
-
+use embassy_net::Runner;
+use embassy_net::StackResources;
+use embassy_time::Duration;
+use embassy_time::Timer;
+use esp_hal::clock::CpuClock;
+use esp_hal::gpio::Flex;
+use esp_hal::gpio::Level;
+use esp_hal::gpio::Output;
+use esp_hal::gpio::OutputConfig;
+use esp_hal::ram;
+use esp_hal::rng::Rng;
+use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
-use esp_radio::wifi::{
-    AuthenticationMethodConfig, Config, ControllerConfig, Interface, WifiController,
-    sta::StationConfig,
-};
+use esp_radio::wifi::AuthenticationMethodConfig;
+use esp_radio::wifi::Config;
+use esp_radio::wifi::ControllerConfig;
+use esp_radio::wifi::Interface;
+use esp_radio::wifi::PowerSaveMode;
+use esp_radio::wifi::WifiController;
+use esp_radio::wifi::ap::EventInfo;
+use esp_radio::wifi::sta::StationConfig;
 
-use crate::channel::tcp::TcpChannel;
-use probe::io::bitbang::BitBangIo;
-use probe::transport::swd::Swd;
+use crate::bitbang::BitBangIo;
+use crate::tcp::TcpChannel;
+
+const SSID: &str = env!("SSID");
+const PASSWORD: &str = env!("PASSWORD");
+const DAP_PORT: u16 = 8080;
+
+esp_bootloader_esp_idf::esp_app_desc!();
 
 #[panic_handler]
-fn panic(info: &core::panic::PanicInfo) -> ! {
-    println!("Panic!: {:?}", info);
+fn panic(info: &PanicInfo) -> ! {
+    println!("Panic: {:?}", info);
     loop {}
 }
 
 macro_rules! mk_static {
-    ($t:ty,$val:expr) => {{
+    ($t:ty, $val:expr) => {{
         static STATIC_CELL: static_cell::StaticCell<$t> = static_cell::StaticCell::new();
         #[deny(unused_attributes)]
         let x = STATIC_CELL.uninit().write(($val));
         x
     }};
 }
-
-mod channel;
-mod cmd;
-mod probe;
-
-// This creates a default app-descriptor required by the esp-idf bootloader.
-// For more information see: <https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-reference/system/app_image_format.html#application-description>
-esp_bootloader_esp_idf::esp_app_desc!();
-
-const SSID: &str = env!("SSID");
-const PASSWORD: &str = env!("PASSWORD");
-
-const DAP_PORT: u16 = 8080;
 
 #[allow(
     clippy::large_stack_frames,
@@ -81,20 +86,17 @@ async fn main(spawner: Spawner) -> ! {
             )),
     );
 
-    println!("linking wifi...");
-    let wifi_sta_device = esp_radio::wifi::Interface::station();
-    let mut controller = esp_radio::wifi::WifiController::new(
+    println!("Connecting to Wi-Fi...");
+    let wifi_sta_device = Interface::station();
+    let mut controller = WifiController::new(
         peripherals.WIFI,
         ControllerConfig::default().with_initial_config(station_config),
     )
     .unwrap();
-    // 关闭esp32的wifi省电模式，否则会导致DAPLink通信不稳定
-    controller
-        .set_power_saving(esp_radio::wifi::PowerSaveMode::None)
-        .ok();
+    // Disable Wi-Fi power saving to prevent latency spikes during SWD sessions.
+    controller.set_power_saving(PowerSaveMode::None).ok();
 
     let sta_config = embassy_net::Config::dhcpv4(Default::default());
-
     let rng = Rng::new();
     let seed = (rng.random() as u64) << 32 | rng.random() as u64;
 
@@ -123,8 +125,8 @@ async fn main(spawner: Spawner) -> ! {
 
     let swclk = Output::new(peripherals.GPIO0, Level::Low, OutputConfig::default());
     let swdio = Flex::new(peripherals.GPIO1);
-    let swd_io = probe::io::bitbang::BitBangIo::new(swclk, swdio, None);
-    let swd = probe::transport::swd::Swd::new(swd_io);
+    let swd_io = BitBangIo::new(swclk, swdio, None);
+    let swd = Swd::new(swd_io);
 
     spawner.spawn(dap_tcp_task(ch, swd).unwrap());
 
@@ -141,44 +143,34 @@ async fn dap_tcp_task(mut ch: TcpChannel<'static>, mut transport: Swd<BitBangIo<
 
 #[embassy_executor::task]
 async fn connection(mut controller: WifiController<'static>) {
-    println!("start connection task");
+    println!("Start connection task");
 
     loop {
         match controller.connect_async().await {
-            Ok(_) => {
-                // wait until we're no longer connected
-                loop {
-                    let info = embassy_futures::select::select(
-                        controller.wait_for_disconnect_async(),
-                        controller.wait_for_access_point_connected_event_async(),
-                    )
-                    .await;
+            Ok(_) => loop {
+                let info = select::select(
+                    controller.wait_for_disconnect_async(),
+                    controller.wait_for_access_point_connected_event_async(),
+                )
+                .await;
 
-                    match info {
-                        Either::First(station_disconnected) => {
-                            if let Ok(station_disconnected) = station_disconnected {
-                                println!("Station disconnected: {:?}", station_disconnected);
-                                break;
-                            }
-                        }
-                        Either::Second(event) => {
-                            if let Ok(event) = event {
-                                match event {
-                                    esp_radio::wifi::ap::EventInfo::Connected(info) => {
-                                        println!("Station connected: {:?}", info);
-                                    }
-                                    esp_radio::wifi::ap::EventInfo::Disconnected(info) => {
-                                        println!("Station disconnected: {:?}", info);
-                                    }
-                                }
-                            }
-                        }
+                match info {
+                    Either::First(Ok(disconnected)) => {
+                        println!("Station disconnected: {:?}", disconnected);
+                        break;
                     }
+                    Either::Second(Ok(event)) => match event {
+                        EventInfo::Connected(info) => println!("Station connected: {:?}", info),
+                        EventInfo::Disconnected(info) => {
+                            println!("Station disconnected: {:?}", info)
+                        }
+                    },
+                    _ => {}
                 }
-            }
+            },
             Err(e) => {
-                println!("Failed to connect to wifi: {e:?}");
-                Timer::after(Duration::from_millis(5000)).await
+                println!("Failed to connect to Wi-Fi: {:?}", e);
+                Timer::after(Duration::from_millis(5000)).await;
             }
         }
     }

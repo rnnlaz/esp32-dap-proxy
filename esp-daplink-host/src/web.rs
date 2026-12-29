@@ -1,17 +1,24 @@
 use std::convert::Infallible;
+use std::error::Error;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
+use axum::Json;
+use axum::Router;
 use axum::extract::State;
 use axum::response::Html;
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::routing::get;
-use axum::{Json, Router};
+use axum::response::sse::Event;
+use axum::response::sse::KeepAlive;
+use axum::response::sse::Sse;
+use axum::routing;
 use serde::Serialize;
-use tokio_stream::StreamExt;
+use tokio::net::TcpListener;
+use tokio_stream::Stream;
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::logs::{self, LogEvent};
+use crate::logs;
+use crate::logs::LogEvent;
 use crate::metrics;
 
 #[derive(Clone)]
@@ -32,7 +39,6 @@ struct Status {
 
 #[derive(Serialize)]
 struct RttStats {
-    /// EWMA 平均（毫秒）
     avg_ms: f64,
     last_ms: f64,
     max_ms: f64,
@@ -51,35 +57,31 @@ struct Counters {
     link_errors: u64,
 }
 
-fn rtt_us(a: &std::sync::atomic::AtomicU32) -> f64 {
-    a.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
+fn rtt_ms(counter: &AtomicU32) -> f64 {
+    counter.load(Ordering::Relaxed) as f64 / 1000.0
 }
 
 fn rtt_stats() -> RttStats {
     RttStats {
-        avg_ms: rtt_us(&metrics::LINK_RTT_US_EWMA),
-        last_ms: rtt_us(&metrics::LINK_RTT_US_LAST),
-        max_ms: rtt_us(&metrics::LINK_RTT_US_MAX),
+        avg_ms: rtt_ms(&metrics::LINK_RTT_US_EWMA),
+        last_ms: rtt_ms(&metrics::LINK_RTT_US_LAST),
+        max_ms: rtt_ms(&metrics::LINK_RTT_US_MAX),
     }
 }
 
-pub async fn serve(
-    addr: &str,
-    target: String,
-    usbip_listen: String,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn serve(addr: &str, target: String, usbip_listen: String) -> Result<(), Box<dyn Error>> {
     let app = Router::new()
-        .route("/", get(dashboard))
-        .route("/api/status", get(status))
-        .route("/api/logs/history", get(log_history))
-        .route("/api/logs/stream", get(log_stream))
+        .route("/", routing::get(dashboard))
+        .route("/api/status", routing::get(status))
+        .route("/api/logs/history", routing::get(log_history))
+        .route("/api/logs/stream", routing::get(log_stream))
         .with_state(WebState {
             target,
             usbip_listen,
         });
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("🖥 Web 控制台: http://{addr}");
+    let listener = TcpListener::bind(addr).await?;
+    tracing::info!("Web 控制台: http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -113,7 +115,9 @@ async fn log_history() -> Json<Vec<Arc<LogEvent>>> {
     Json(logs::history())
 }
 
-async fn log_stream() -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+async fn log_stream() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    use tokio_stream::StreamExt;
+
     let rx = logs::subscribe();
     let stream = BroadcastStream::new(rx).filter_map(|item| {
         item.ok().map(|ev| {

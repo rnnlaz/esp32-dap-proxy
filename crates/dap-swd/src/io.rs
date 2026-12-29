@@ -1,5 +1,3 @@
-pub mod bitbang;
-
 pub trait Io {
     fn set_clk_high(&mut self);
     fn set_clk_low(&mut self);
@@ -14,7 +12,7 @@ pub trait Io {
 
     fn clock_cycle(&mut self);
 
-    fn set_reset(&mut self, high: bool) {}
+    fn set_reset(&mut self, _high: bool) {}
 
     fn line_reset(&mut self) {
         self.set_data_high();

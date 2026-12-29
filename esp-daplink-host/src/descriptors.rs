@@ -10,39 +10,33 @@ pub const PRODUCT: &str = "ESP-DAPLink CMSIS-DAP v2";
 pub const SERIAL: &str = "ESP32-DAPLINK-0001";
 pub const INTERFACE: &str = "CMSIS-DAP v2";
 
-/// 设备描述符
 pub const DEVICE_DESCRIPTOR: &[u8] = &[
-    18,   // bLength
-    0x01, // bDescriptorType: DEVICE
+    18,
+    0x01,
     0x00,
-    0x02, // bcdUSB: 2.00
+    0x02,
     0x00,
     0x00,
-    0x00, // class / subclass / protocol: 在接口级声明
-    64,   // bMaxPacketSize0
-    (VID & 0xFF) as u8,
+    0x00,
+    64,
+    (VID & 0xff) as u8,
     (VID >> 8) as u8,
-    (PID & 0xFF) as u8,
+    (PID & 0xff) as u8,
     (PID >> 8) as u8,
-    (BCD_DEVICE & 0xFF) as u8,
+    (BCD_DEVICE & 0xff) as u8,
     (BCD_DEVICE >> 8) as u8,
     1,
     2,
-    3, // iManufacturer / iProduct / iSerialNumber
-    1, // bNumConfigurations
+    3,
+    1,
 ];
 
-/// 配置描述符：config + interface + EP1 OUT bulk + EP1 IN bulk
+// Config (9) + CMSIS-DAP v2 vendor interface (9) + EP1 OUT bulk (7) + EP1 IN bulk (7) = 32 bytes.
 pub const CONFIG_DESCRIPTOR: &[u8] = &[
-    // Config Header
-    9, 0x02, 32, 0x00, 1, 1, 0, 0x80, 250,
-    // Interface Descriptor - Vendor Specific（CMSIS-DAP v2）
-    9, 0x04, 0, 0, 2, 0xFF, 0x00, 0x00, 4, // EP1 OUT Bulk, wMaxPacketSize = 512
-    7, 0x05, 0x01, 0x02, 0x00, 0x02, 0, // EP1 IN Bulk, wMaxPacketSize = 512
-    7, 0x05, 0x81, 0x02, 0x00, 0x02, 0,
+    9, 0x02, 32, 0x00, 1, 1, 0, 0x80, 250, 9, 0x04, 0, 0, 2, 0xff, 0x00, 0x00, 4, 7, 0x05, 0x01,
+    0x02, 0x00, 0x02, 0, 7, 0x05, 0x81, 0x02, 0x00, 0x02, 0,
 ];
 
-/// 语言 ID 描述符
 pub const LANGID_DESCRIPTOR: &[u8] = &[4, 0x03, 0x09, 0x04];
 
 pub fn string_descriptor(index: u8) -> Option<Vec<u8>> {
@@ -54,11 +48,40 @@ pub fn string_descriptor(index: u8) -> Option<Vec<u8>> {
         4 => INTERFACE,
         _ => return None,
     };
-    let mut out = Vec::with_capacity(2 + s.len() * 2);
-    out.push((2 + s.len() as u16 * 2) as u8);
-    out.push(0x03); // bDescriptorType: STRING
-    for unit in s.encode_utf16() {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let total_len = 2usize.checked_add(units.len() * 2)?;
+    let total_len = u8::try_from(total_len).ok()?;
+    let mut out = Vec::with_capacity(total_len as usize);
+    out.push(total_len);
+    out.push(0x03);
+    for unit in units {
         out.extend_from_slice(&unit.to_le_bytes());
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CONFIG_DESCRIPTOR;
+    use super::DEVICE_DESCRIPTOR;
+    use super::LANGID_DESCRIPTOR;
+    use super::VENDOR;
+    use super::string_descriptor;
+
+    #[test]
+    fn descriptor_lengths_match_headers() {
+        assert_eq!(DEVICE_DESCRIPTOR[0] as usize, DEVICE_DESCRIPTOR.len());
+        let total_len = u16::from_le_bytes([CONFIG_DESCRIPTOR[2], CONFIG_DESCRIPTOR[3]]);
+        assert_eq!(total_len as usize, CONFIG_DESCRIPTOR.len());
+    }
+
+    #[test]
+    fn string_descriptor_encoding() {
+        assert_eq!(string_descriptor(0).as_deref(), Some(LANGID_DESCRIPTOR));
+        let vendor = string_descriptor(1).unwrap();
+        assert_eq!(vendor[0] as usize, vendor.len());
+        assert_eq!(vendor[1], 0x03);
+        assert_eq!(vendor.len(), 2 + VENDOR.len() * 2);
+        assert!(string_descriptor(5).is_none());
+    }
 }

@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/dap-frame",
+    "crates/dap-swd",
+    "crates/cmsis-dap",
     "esp-daplink-host",
+]
+exclude = [
     "esp-daplink-target",
 ]

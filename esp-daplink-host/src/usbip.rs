@@ -1,7 +1,9 @@
 use std::error::Error;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 
 use crate::bridge::DapBridge;
 use crate::descriptors;
@@ -25,13 +27,13 @@ const DIR_IN: u32 = 1;
 const EIO: i32 = 5;
 const EPIPE: i32 = 32;
 
-/// CMD_SUBMIT / CMD_UNLINK / RET_SUBMIT / RET_UNLINK 通用头长
+// Common header length for CMD_SUBMIT, CMD_UNLINK, RET_SUBMIT, and RET_UNLINK.
 const HEADER_LEN: usize = 48;
 
 pub async fn serve(addr: &str, target: &str) -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind(addr).await?;
     tracing::info!(
-        "等待 USB/IP 客户端 attach（busid {}）…",
+        "等待 USB/IP 客户端 attach（busid {}）",
         descriptors::USBIP_BUSID
     );
     loop {
@@ -81,14 +83,14 @@ async fn handle_connection(
 }
 
 async fn reply_devlist(stream: &mut TcpStream) -> Result<(), Box<dyn Error + Send + Sync>> {
-    tracing::info!("OP_REQ_DEVLIST → 导出虚拟 CMSIS-DAP v2");
+    tracing::info!("OP_REQ_DEVLIST -> 导出虚拟 CMSIS-DAP v2");
     let mut r = Vec::with_capacity(0x148);
     r.extend_from_slice(&VERSION.to_be_bytes());
     r.extend_from_slice(&OP_REP_DEVLIST.to_be_bytes());
-    r.extend_from_slice(&0u32.to_be_bytes()); // status
-    r.extend_from_slice(&1u32.to_be_bytes()); // 导出设备数
+    r.extend_from_slice(&0u32.to_be_bytes());
+    r.extend_from_slice(&1u32.to_be_bytes());
     push_device_body(&mut r);
-    r.extend_from_slice(&[0xFF, 0x00, 0x00, 0x00]);
+    r.extend_from_slice(&[0xff, 0x00, 0x00, 0x00]);
     stream.write_all(&r).await?;
     stream.flush().await?;
     Ok(())
@@ -114,7 +116,7 @@ async fn reply_import(stream: &mut TcpStream) -> Result<bool, Box<dyn Error + Se
         return Ok(false);
     }
 
-    tracing::info!("OP_REQ_IMPORT → 握手成功，进入 URB 循环");
+    tracing::info!("OP_REQ_IMPORT -> 握手成功，进入 URB 循环");
     metrics::bump(&metrics::USB_SESSIONS);
     r.extend_from_slice(&0u32.to_be_bytes());
     push_device_body(&mut r);
@@ -132,18 +134,18 @@ fn push_device_body(buf: &mut Vec<u8>) {
     busid[..descriptors::USBIP_BUSID.len()].copy_from_slice(descriptors::USBIP_BUSID.as_bytes());
     buf.extend_from_slice(&busid);
 
-    buf.extend_from_slice(&1u32.to_be_bytes()); // busnum
-    buf.extend_from_slice(&1u32.to_be_bytes()); // devnum
-    buf.extend_from_slice(&3u32.to_be_bytes()); // speed: high
+    buf.extend_from_slice(&1u32.to_be_bytes());
+    buf.extend_from_slice(&1u32.to_be_bytes());
+    buf.extend_from_slice(&3u32.to_be_bytes());
     buf.extend_from_slice(&descriptors::VID.to_be_bytes());
     buf.extend_from_slice(&descriptors::PID.to_be_bytes());
     buf.extend_from_slice(&descriptors::BCD_DEVICE.to_be_bytes());
-    buf.push(0x00); // bDeviceClass
-    buf.push(0x00); // bDeviceSubClass
-    buf.push(0x00); // bDeviceProtocol
-    buf.push(0x01); // bConfigurationValue
-    buf.push(0x01); // bNumConfigurations
-    buf.push(0x01); // bNumInterfaces
+    buf.push(0x00);
+    buf.push(0x00);
+    buf.push(0x00);
+    buf.push(0x01);
+    buf.push(0x01);
+    buf.push(0x01);
 }
 
 async fn urb_loop(
@@ -163,7 +165,7 @@ async fn urb_loop(
 
         match command {
             CMD_SUBMIT => {
-                // 先读保持流同步
+                // Consume OUT payload before dispatching to keep the TCP stream synchronized.
                 let mut out_data = Vec::new();
                 if direction == DIR_OUT && transfer_len > 0 {
                     out_data.resize(transfer_len as usize, 0);
@@ -179,7 +181,7 @@ async fn urb_loop(
                     }
                     (_, DIR_OUT) => {
                         tracing::debug!(
-                            "EP1 OUT ← DAP 命令 0x{:02X}（{} 字节）",
+                            "EP1 OUT <- DAP 命令 0x{:02x}（{} 字节）",
                             out_data.first().copied().unwrap_or(0),
                             out_data.len()
                         );
@@ -200,7 +202,7 @@ async fn urb_loop(
                             metrics::bump(&metrics::EP1_IN_FRAMES);
                             metrics::add(&metrics::EP1_IN_BYTES, data.len() as u64);
                             tracing::debug!(
-                                "EP1 IN → DAP 响应 0x{:02X}({} 字节){}",
+                                "EP1 IN -> DAP 响应 0x{:02x}（{} 字节）{}",
                                 data.first().copied().unwrap_or(0),
                                 data.len(),
                                 describe_dap_status(&data)
@@ -237,14 +239,15 @@ fn ep0_control(setup: &[u8], _out_data: &[u8]) -> (i32, Vec<u8>) {
 
     if bm_request_type & 0x80 != 0 {
         let payload: Option<Vec<u8>> =
-            match (bm_request_type, b_request, w_value >> 8, w_value & 0xFF) {
-                (0x80, 0x00, _, _) => Some(vec![0x00, 0x00]), // GET_STATUS
+            match (bm_request_type, b_request, w_value >> 8, w_value & 0xff) {
+                (0x80, 0x00, _, _) | (0x81, 0x00, _, _) | (0x82, 0x00, _, _) => {
+                    Some(vec![0x00, 0x00])
+                }
                 (0x80, 0x06, 0x01, _) => Some(descriptors::DEVICE_DESCRIPTOR.to_vec()),
                 (0x80, 0x06, 0x02, _) => Some(descriptors::CONFIG_DESCRIPTOR.to_vec()),
                 (0x80, 0x06, 0x03, index) => descriptors::string_descriptor(index as u8),
-                (0x80, 0x08, _, _) => Some(vec![0x01]), // GET_CONFIGURATION
-                (0x81, 0x00, _, _) | (0x82, 0x00, _, _) => Some(vec![0x00, 0x00]), // GET_STATUS(interface/endpoint)
-                (0x80, 0x0A, _, _) => Some(vec![0x00]),                            // GET_INTERFACE
+                (0x80, 0x08, _, _) => Some(vec![0x01]),
+                (0x80, 0x0a, _, _) => Some(vec![0x00]),
                 _ => None,
             };
         return match payload {
@@ -257,17 +260,17 @@ fn ep0_control(setup: &[u8], _out_data: &[u8]) -> (i32, Vec<u8>) {
     }
 
     match b_request {
-        0x01 | 0x03 | 0x09 | 0x0B => (0, Vec::new()),
+        0x01 | 0x03 | 0x09 | 0x0b => (0, Vec::new()),
         _ => (EPIPE, Vec::new()),
     }
 }
 
 fn describe_dap_status(data: &[u8]) -> String {
     match data.first() {
-        Some(0x05) if data.len() >= 3 => format!(" count={} status=0x{:02X}", data[1], data[2]),
+        Some(0x05) if data.len() >= 3 => format!(" count={} status=0x{:02x}", data[1], data[2]),
         Some(0x06) if data.len() >= 4 => {
             let count = u16::from_le_bytes([data[1], data[2]]);
-            format!(" count={} status=0x{:02X}", count, data[3])
+            format!(" count={} status=0x{:02x}", count, data[3])
         }
         _ => String::new(),
     }
@@ -282,16 +285,16 @@ async fn send_ret_submit(
     let mut r = Vec::with_capacity(HEADER_LEN + data.len());
     r.extend_from_slice(&RET_SUBMIT.to_be_bytes());
     r.extend_from_slice(&seqnum.to_be_bytes());
-    r.extend_from_slice(&0u32.to_be_bytes()); // devid
-    r.extend_from_slice(&0u32.to_be_bytes()); // direction
-    r.extend_from_slice(&0u32.to_be_bytes()); // ep
+    r.extend_from_slice(&0u32.to_be_bytes());
+    r.extend_from_slice(&0u32.to_be_bytes());
+    r.extend_from_slice(&0u32.to_be_bytes());
     r.extend_from_slice(&status.to_be_bytes());
-    r.extend_from_slice(&(data.len() as u32).to_be_bytes()); // actual_length
-    r.extend_from_slice(&0u32.to_be_bytes()); // start_frame
-    r.extend_from_slice(&0u32.to_be_bytes()); // number_of_packets
-    r.extend_from_slice(&0u32.to_be_bytes()); // error_count
-    r.extend_from_slice(&[0u8; 8]); // padding
-    r.extend_from_slice(data); // IN 方向载荷
+    r.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    r.extend_from_slice(&0u32.to_be_bytes());
+    r.extend_from_slice(&0u32.to_be_bytes());
+    r.extend_from_slice(&0u32.to_be_bytes());
+    r.extend_from_slice(&[0u8; 8]);
+    r.extend_from_slice(data);
     stream.write_all(&r).await?;
     stream.flush().await?;
     Ok(())
@@ -304,12 +307,41 @@ async fn send_ret_unlink(
     let mut r = Vec::with_capacity(HEADER_LEN);
     r.extend_from_slice(&RET_UNLINK.to_be_bytes());
     r.extend_from_slice(&seqnum.to_be_bytes());
-    r.extend_from_slice(&0u32.to_be_bytes()); // devid
-    r.extend_from_slice(&0u32.to_be_bytes()); // direction
-    r.extend_from_slice(&0u32.to_be_bytes()); // ep
-    r.extend_from_slice(&0i32.to_be_bytes()); // status
-    r.extend_from_slice(&[0u8; 24]); // padding
+    r.extend_from_slice(&0u32.to_be_bytes());
+    r.extend_from_slice(&0u32.to_be_bytes());
+    r.extend_from_slice(&0u32.to_be_bytes());
+    r.extend_from_slice(&0i32.to_be_bytes());
+    r.extend_from_slice(&[0u8; 24]);
     stream.write_all(&r).await?;
     stream.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EPIPE;
+    use super::ep0_control;
+    use crate::descriptors;
+
+    #[test]
+    fn ep0_control_handles_standard_requests() {
+        // GET_DESCRIPTOR(DEVICE), wLength = 8 (truncated).
+        let (status, data) = ep0_control(&[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x08, 0x00], &[]);
+        assert_eq!(status, 0);
+        assert_eq!(data, &descriptors::DEVICE_DESCRIPTOR[..8]);
+
+        // GET_DESCRIPTOR(CONFIG), wLength = 64.
+        let (status, data) = ep0_control(&[0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 0x40, 0x00], &[]);
+        assert_eq!(status, 0);
+        assert_eq!(data, descriptors::CONFIG_DESCRIPTOR);
+
+        // SET_CONFIGURATION.
+        let (status, data) = ep0_control(&[0x00, 0x09, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00], &[]);
+        assert_eq!(status, 0);
+        assert!(data.is_empty());
+
+        // Unsupported request stalls with EPIPE.
+        let (status, _) = ep0_control(&[0x80, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], &[]);
+        assert_eq!(status, EPIPE);
+    }
 }
