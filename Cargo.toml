@@ -2,5 +2,7 @@
 resolver = "2"
 members = [
     "esp-daplink-host",
+]
+exclude = [
     "esp-daplink-target",
 ]
